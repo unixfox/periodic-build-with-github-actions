@@ -1,4 +1,4 @@
-From b9137031dabb647fefc6caf6348b81ff60e0e4cd Mon Sep 17 00:00:00 2001
+From 40b5e63f002cebe7ea0be2b775fe3fe362928f9b Mon Sep 17 00:00:00 2001
 From: Emilien <4016501+unixfox@users.noreply.github.com>
 Date: Fri, 25 Sep 2026 16:05:11 +0200
 Subject: [PATCH 4/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20serve=20native=20?=
@@ -639,5 +639,5 @@ index 0000000000..67fbb35493
 +  return { agentId, topicId };
 +};
 -- 
-2.55.0
+2.56.0
 

@@ -1,4 +1,4 @@
-From cd83f722922011f46121b9e4fa40a78c325cf6aa Mon Sep 17 00:00:00 2001
+From 7d752f4c590050f20d0eaf8bfc4647a88c5f21a4 Mon Sep 17 00:00:00 2001
 From: Emilien <4016501+unixfox@users.noreply.github.com>
 Date: Fri, 25 Sep 2026 16:05:11 +0200
 Subject: [PATCH 3/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20refuse=20tool=20c?=
@@ -190,5 +190,5 @@ index 0000000000..60625dd30d
 +  return staticPolicy !== 'never';
 +};
 -- 
-2.55.0
+2.56.0
 

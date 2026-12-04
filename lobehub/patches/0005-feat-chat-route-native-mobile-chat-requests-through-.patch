@@ -1,4 +1,4 @@
-From c0c3a105f9eee77cf832d631511705f65f019873 Mon Sep 17 00:00:00 2001
+From 2c620eac8c5a247899dea1beff8dc643314063a8 Mon Sep 17 00:00:00 2001
 From: Emilien <4016501+unixfox@users.noreply.github.com>
 Date: Fri, 25 Sep 2026 16:05:12 +0200
 Subject: [PATCH 5/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20route=20native=20?=
@@ -10,12 +10,12 @@ Content-Transfer-Encoding: 8bit
 
 Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
 ---
- .../webapi/chat/[provider]/route.test.ts      | 85 ++++++++++++++++++-
+ .../webapi/chat/[provider]/route.test.ts      | 84 ++++++++++++++++++-
  .../(backend)/webapi/chat/[provider]/route.ts | 20 ++++-
- 2 files changed, 102 insertions(+), 3 deletions(-)
+ 2 files changed, 101 insertions(+), 3 deletions(-)
 
 diff --git a/src/app/(backend)/webapi/chat/[provider]/route.test.ts b/src/app/(backend)/webapi/chat/[provider]/route.test.ts
-index 66dce14939..0dbfd183aa 100644
+index a87ee9a4c8..64365ea8af 100644
 --- a/src/app/(backend)/webapi/chat/[provider]/route.test.ts
 +++ b/src/app/(backend)/webapi/chat/[provider]/route.test.ts
 @@ -1,12 +1,13 @@
@@ -23,7 +23,7 @@ index 66dce14939..0dbfd183aa 100644
 -import { REQUEST_TOPIC_ID_HEADER } from '@lobechat/const';
 +import { LOBE_CHAT_TRACE_HEADER, REQUEST_TOPIC_ID_HEADER } from '@lobechat/const';
  import { type LobeRuntimeAI } from '@lobechat/model-runtime';
- import { ModelRuntime } from '@lobechat/model-runtime';
+ import { AgentRuntimeErrorType, ModelEmptyError, ModelRuntime } from '@lobechat/model-runtime';
 -import { ChatErrorType } from '@lobechat/types';
 +import { ChatErrorType, TraceNameMap } from '@lobechat/types';
  import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -34,8 +34,8 @@ index 66dce14939..0dbfd183aa 100644
  
  import { POST } from './route';
  
-@@ -19,6 +20,16 @@ vi.mock('@/server/modules/ModelRuntime', () => ({
-   createTraceOptions: vi.fn().mockReturnValue({}),
+@@ -31,6 +32,16 @@ vi.mock('@/server/modules/AgentRuntime/factory', async (importOriginal) => ({
+   createStreamEventManager: () => ({ openLlmRelayChannel: vi.fn(), sendLlmExecute: vi.fn() }),
  }));
  
 +vi.mock('@/database/models/topic', () => ({
@@ -51,11 +51,10 @@ index 66dce14939..0dbfd183aa 100644
  vi.mock('@/auth', () => ({
    auth: {
      api: {
-@@ -150,4 +161,74 @@ describe('POST handler', () => {
-       });
+@@ -222,4 +233,73 @@ describe('POST handler', () => {
+       expect(await response.text()).toBe('event: text\ndata: "OK"\n\n');
      });
    });
-+
 +  describe('native mobile tools', () => {
 +    const weatherTool = {
 +      function: { name: 'meteoblue____getWeather____mcp', parameters: { type: 'object' } },
@@ -127,48 +126,48 @@ index 66dce14939..0dbfd183aa 100644
 +  });
  });
 diff --git a/src/app/(backend)/webapi/chat/[provider]/route.ts b/src/app/(backend)/webapi/chat/[provider]/route.ts
-index 2d2379091d..87ca43345d 100644
+index f78a016dfb..402d0bb314 100644
 --- a/src/app/(backend)/webapi/chat/[provider]/route.ts
 +++ b/src/app/(backend)/webapi/chat/[provider]/route.ts
-@@ -5,6 +5,7 @@ import { ChatErrorType } from '@lobechat/types';
- 
- import { checkAuth } from '@/app/(backend)/middleware/auth';
- import { createTraceOptions, initModelRuntimeFromDB } from '@/server/modules/ModelRuntime';
+@@ -7,6 +7,7 @@ import { checkAuth } from '@/app/(backend)/middleware/auth';
+ import { initModelRuntimeForRequest } from '@/server/modules/AgentRuntime/llmRelay/oneShot';
+ import { runRouteWithLlmRelayRequest } from '@/server/modules/AgentRuntime/llmRelay/requestScope';
+ import { createTraceOptions } from '@/server/modules/ModelRuntime';
 +import { chatWithNativeMobileTools } from '@/server/services/nativeMobileChat';
  import { type ChatStreamPayload } from '@/types/openai/chat';
  import { createErrorResponse } from '@/utils/errorResponse';
  import { getTracePayload } from '@/utils/trace';
-@@ -36,12 +37,29 @@ export const POST = checkAuth(async (req: Request, { params, userId, serverDB })
-       traceOptions = createTraceOptions(data, { provider, trace: tracePayload });
-     }
+@@ -44,12 +45,29 @@ export const POST = checkAuth(async (req: Request, { params, userId, serverDB })
+         traceOptions = createTraceOptions(data, { provider, trace: tracePayload });
+       }
  
--    return await modelRuntime.chat(data, {
-+    const chatOptions = {
-       user: userId,
-       ...traceOptions,
-       metadata: { topicId: req.headers.get(REQUEST_TOPIC_ID_HEADER) ?? undefined },
-+    };
+-      const response = await modelRuntime.chat(data, {
++      const chatOptions = {
+         user: userId,
+         ...traceOptions,
+         metadata: { topicId: req.headers.get(REQUEST_TOPIC_ID_HEADER) ?? undefined },
++      };
 +
-+    // Native mobile apps have no tool loop: serve their conversation turns with
-+    // the agent's tools on the server. Everything else stays a plain completion.
-+    const nativeMobileResponse = await chatWithNativeMobileTools({
-+      chatOptions,
-+      headers: req.headers,
-+      modelRuntime,
-+      payload: data,
-+      provider,
-+      serverDB,
-       signal: req.signal,
-+      trace: tracePayload,
-+      userId,
-+      workspaceId,
-     });
-+    if (nativeMobileResponse) return nativeMobileResponse;
++      // Native mobile apps have no tool loop: serve their conversation turns with
++      // the agent's tools on the server. Everything else stays a plain completion.
++      const nativeMobileResponse = await chatWithNativeMobileTools({
++        chatOptions,
++        headers: req.headers,
++        modelRuntime,
++        payload: data,
++        provider,
++        serverDB,
+         signal: req.signal,
++        trace: tracePayload,
++        userId,
++        workspaceId,
+       });
++      if (nativeMobileResponse) return nativeMobileResponse;
 +
-+    return await modelRuntime.chat(data, { ...chatOptions, signal: req.signal });
-   } catch (e) {
-     const {
-       errorType = ChatErrorType.InternalServerError,
++      const response = await modelRuntime.chat(data, { ...chatOptions, signal: req.signal });
+ 
+       // A routed chat can fail before its first byte (e.g. an empty completion); surface that
+       // as the structured error below instead of the framework's 500 page.
 -- 
-2.55.0
+2.56.0
 

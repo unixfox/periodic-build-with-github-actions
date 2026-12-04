@@ -1,4 +1,4 @@
-From 92181ab8c0fdd7c1296c875b6685422d19c58e59 Mon Sep 17 00:00:00 2001
+From 1d1f397ff5aef18b1704705fe8622703dc16f0b1 Mon Sep 17 00:00:00 2001
 From: Emilien <4016501+unixfox@users.noreply.github.com>
 Date: Fri, 25 Sep 2026 16:05:11 +0200
 Subject: [PATCH 2/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20add=20a=20server-?=
@@ -636,5 +636,5 @@ index 0000000000..cf6e881dc3
 +  return new Response(stream, { headers: response.headers, status: response.status });
 +};
 -- 
-2.55.0
+2.56.0
 

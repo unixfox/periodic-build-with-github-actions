@@ -1,4 +1,4 @@
-From ac39e08f20f58f4a34db8239e9e631aacd49af30 Mon Sep 17 00:00:00 2001
+From b4986c2e7ec3a49dc075bdcddcf276441dd40f77 Mon Sep 17 00:00:00 2001
 From: Emilien <4016501+unixfox@users.noreply.github.com>
 Date: Fri, 25 Sep 2026 16:05:10 +0200
 Subject: [PATCH 1/5] =?UTF-8?q?=E2=9C=A8=20feat(aiAgent):=20resolve=20the?=
@@ -271,5 +271,5 @@ index 0000000000..0b796a77b6
 +  return { manifestMap, sourceMap: discovery.toolSourceMap, tools };
 +};
 -- 
-2.55.0
+2.56.0
 
