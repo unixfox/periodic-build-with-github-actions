@@ -1,0 +1,643 @@
+From b9137031dabb647fefc6caf6348b81ff60e0e4cd Mon Sep 17 00:00:00 2001
+From: Emilien <4016501+unixfox@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 16:05:11 +0200
+Subject: [PATCH 4/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20serve=20native=20?=
+ =?UTF-8?q?mobile=20conversation=20turns=20with=20the=20agent's=20tools?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Detects a native app conversation turn from its user agent and the
+X-lobe-trace header (agent id in sessionId, topicId, traceName
+Conversation), checks the topic belongs to the caller and the agent,
+resolves the tool set and runs the loop. Anything else, or any setup
+failure, falls back to the plain completion.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ .../nativeMobileChat/__tests__/index.test.ts  | 197 +++++++++++++
+ .../nativeMobileChat/__tests__/target.test.ts |  91 ++++++
+ .../src/services/nativeMobileChat/index.ts    | 259 ++++++++++++++++++
+ .../src/services/nativeMobileChat/target.ts   |  42 +++
+ 4 files changed, 589 insertions(+)
+ create mode 100644 apps/server/src/services/nativeMobileChat/__tests__/index.test.ts
+ create mode 100644 apps/server/src/services/nativeMobileChat/__tests__/target.test.ts
+ create mode 100644 apps/server/src/services/nativeMobileChat/index.ts
+ create mode 100644 apps/server/src/services/nativeMobileChat/target.ts
+
+diff --git a/apps/server/src/services/nativeMobileChat/__tests__/index.test.ts b/apps/server/src/services/nativeMobileChat/__tests__/index.test.ts
+new file mode 100644
+index 0000000000..2d089a3338
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/__tests__/index.test.ts
+@@ -0,0 +1,197 @@
++// @vitest-environment node
++import type { ChatMethodOptions } from '@lobechat/model-runtime';
++import type { ChatStreamPayload, MessageToolCall } from '@lobechat/types';
++import { TraceNameMap } from '@lobechat/types';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { resolveChatCompletionToolSet } from '@/server/services/aiAgent/pipeline/chatCompletionToolSet';
++import { ToolExecutionService } from '@/server/services/toolExecution';
++
++import { chatWithNativeMobileTools } from '../index';
++import { APPROVAL_UNAVAILABLE_RESULT } from '../toolCallPolicy';
++
++const topicState = vi.hoisted(() => ({ topic: undefined as unknown }));
++const settingsState = vi.hoisted(() => ({ settings: undefined as unknown }));
++
++vi.mock('@/database/models/topic', () => ({
++  TopicModel: vi.fn(function () {
++    return { findById: async () => topicState.topic };
++  }),
++}));
++vi.mock('@/database/models/user', () => ({
++  UserModel: vi.fn(function () {
++    return { getUserSettings: async () => settingsState.settings };
++  }),
++}));
++vi.mock('@/server/services/agentDocuments', () => ({ AgentDocumentsService: vi.fn() }));
++vi.mock('@/server/services/aiAgent/pipeline/chatCompletionToolSet', () => ({
++  resolveChatCompletionToolSet: vi.fn(),
++}));
++
++const toolName = 'meteoblue____getWeather____mcp';
++const meteoblueManifest = {
++  api: [{ description: '', name: 'getWeather', parameters: { type: 'object' } }],
++  identifier: 'meteoblue',
++  meta: { title: 'meteoblue' },
++  type: 'mcp',
++};
++const toolSet = {
++  manifestMap: { meteoblue: meteoblueManifest },
++  sourceMap: {},
++  tools: [{ function: { name: toolName, parameters: { type: 'object' } }, type: 'function' }],
++} as any;
++const weatherCall: MessageToolCall = {
++  function: { arguments: '{"city":"Paris"}', name: toolName },
++  id: 'call_1',
++  type: 'function',
++};
++
++const sseResponse = (events: [string, unknown][]) =>
++  new Response(
++    events.map(([e, d]) => `id: 1\nevent: ${e}\ndata: ${JSON.stringify(d)}\n\n`).join(''),
++  );
++
++/** First step asks for the weather tool, the second answers with its result. */
++const createModelRuntime = () => {
++  const payloads: ChatStreamPayload[] = [];
++  const chat = vi.fn(async (payload: ChatStreamPayload, options?: ChatMethodOptions) => {
++    payloads.push(payload);
++    if (payloads.length === 1) {
++      await options?.callback?.onToolsCalling?.({ chunk: [], toolsCalling: [weatherCall] });
++      await options?.callback?.onCompletion?.({ text: '', toolsCalling: [weatherCall] });
++      return sseResponse([['stop', 'tool_calls']]);
++    }
++    await options?.callback?.onCompletion?.({ text: 'done' });
++    return sseResponse([
++      ['text', 'done'],
++      ['stop', 'stop'],
++    ]);
++  });
++  return { modelRuntime: { chat } as any, payloads };
++};
++
++const baseParams = () => ({
++  chatOptions: { metadata: {}, user: 'user_1' },
++  headers: new Headers({ 'user-agent': 'LobeHub-Mobile/android-v1.0.22' }),
++  payload: {
++    messages: [{ content: 'Weather in Paris?', role: 'user' }],
++    model: 'deepseek/deepseek-v4.1-flash',
++    stream: true,
++    temperature: 1,
++  } as ChatStreamPayload,
++  provider: 'commandcode',
++  serverDB: {} as any,
++  trace: {
++    enabled: false,
++    sessionId: 'agt_1',
++    topicId: 'tpc_1',
++    traceName: TraceNameMap.Conversation,
++  },
++  userId: 'user_1',
++});
++
++beforeEach(() => {
++  topicState.topic = { agentId: 'agt_1', id: 'tpc_1' };
++  settingsState.settings = undefined;
++  vi.mocked(resolveChatCompletionToolSet).mockResolvedValue(toolSet);
++});
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.clearAllMocks();
++});
++
++describe('chatWithNativeMobileTools', () => {
++  it('runs an enabled tool on the server for a native mobile turn', async () => {
++    const executeTool = vi
++      .spyOn(ToolExecutionService.prototype, 'executeTool')
++      .mockResolvedValue({ content: '{"temperature":20}', executionTime: 1, success: true });
++    const { modelRuntime, payloads } = createModelRuntime();
++
++    const response = await chatWithNativeMobileTools({ ...baseParams(), modelRuntime });
++    const body = await response!.text();
++
++    expect(body).toContain('"done"');
++    expect(body).not.toContain('tool_calls');
++    expect(payloads[0].tools).toEqual(toolSet.tools);
++    expect(executeTool).toHaveBeenCalledWith(
++      expect.objectContaining({ apiName: 'getWeather', identifier: 'meteoblue' }),
++      expect.objectContaining({ agentId: 'agt_1', topicId: 'tpc_1', userId: 'user_1' }),
++    );
++    expect(payloads[1].messages.at(-1)).toMatchObject({
++      content: '{"temperature":20}',
++      role: 'tool',
++    });
++  });
++
++  it('refuses a tool that needs approval instead of running it', async () => {
++    vi.mocked(resolveChatCompletionToolSet).mockResolvedValue({
++      ...toolSet,
++      manifestMap: {
++        meteoblue: {
++          ...meteoblueManifest,
++          api: [{ ...meteoblueManifest.api[0], humanIntervention: 'required' }],
++        },
++      },
++    });
++    const executeTool = vi.spyOn(ToolExecutionService.prototype, 'executeTool');
++    const { modelRuntime, payloads } = createModelRuntime();
++
++    const response = await chatWithNativeMobileTools({ ...baseParams(), modelRuntime });
++    await response!.text();
++
++    expect(executeTool).not.toHaveBeenCalled();
++    expect(payloads[1].messages.at(-1)).toMatchObject({
++      content: APPROVAL_UNAVAILABLE_RESULT,
++      role: 'tool',
++    });
++  });
++
++  it('serves web requests as plain completions', async () => {
++    const { modelRuntime } = createModelRuntime();
++
++    const response = await chatWithNativeMobileTools({
++      ...baseParams(),
++      headers: new Headers({ 'user-agent': 'Mozilla/5.0' }),
++      modelRuntime,
++    });
++
++    expect(response).toBeUndefined();
++    expect(resolveChatCompletionToolSet).not.toHaveBeenCalled();
++  });
++
++  it('does not trust a trace header naming another agent’s topic', async () => {
++    topicState.topic = { agentId: 'agt_other', id: 'tpc_1' };
++    const { modelRuntime } = createModelRuntime();
++
++    expect(await chatWithNativeMobileTools({ ...baseParams(), modelRuntime })).toBeUndefined();
++    expect(resolveChatCompletionToolSet).not.toHaveBeenCalled();
++  });
++
++  it('does not trust a trace header naming a topic the caller cannot read', async () => {
++    topicState.topic = undefined;
++    const { modelRuntime } = createModelRuntime();
++
++    expect(await chatWithNativeMobileTools({ ...baseParams(), modelRuntime })).toBeUndefined();
++  });
++
++  it('falls back to a plain completion when tool discovery fails', async () => {
++    vi.mocked(resolveChatCompletionToolSet).mockRejectedValue(new Error('Agent not found'));
++    vi.spyOn(console, 'error').mockImplementation(() => {});
++    const { modelRuntime } = createModelRuntime();
++
++    expect(await chatWithNativeMobileTools({ ...baseParams(), modelRuntime })).toBeUndefined();
++    expect(modelRuntime.chat).not.toHaveBeenCalled();
++  });
++
++  it('falls back to a plain completion when the agent has no runnable tools', async () => {
++    vi.mocked(resolveChatCompletionToolSet).mockResolvedValue({
++      manifestMap: {},
++      sourceMap: {},
++      tools: [],
++    });
++    const { modelRuntime } = createModelRuntime();
++
++    expect(await chatWithNativeMobileTools({ ...baseParams(), modelRuntime })).toBeUndefined();
++  });
++});
+diff --git a/apps/server/src/services/nativeMobileChat/__tests__/target.test.ts b/apps/server/src/services/nativeMobileChat/__tests__/target.test.ts
+new file mode 100644
+index 0000000000..8aa87a73ff
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/__tests__/target.test.ts
+@@ -0,0 +1,91 @@
++// @vitest-environment node
++import type { ChatStreamPayload, TracePayload } from '@lobechat/types';
++import { TraceNameMap } from '@lobechat/types';
++import { describe, expect, it } from 'vitest';
++
++import { resolveNativeMobileToolLoopTarget } from '../target';
++
++const androidHeaders = new Headers({ 'user-agent': 'LobeHub-Mobile/android-v1.0.22' });
++
++const payload: ChatStreamPayload = {
++  messages: [{ content: 'hi', role: 'user' }],
++  model: 'deepseek/deepseek-v4.1-flash',
++  stream: true,
++  temperature: 1,
++};
++
++// As captured from the Android app: tracing disabled, agent id in `sessionId`.
++const conversationTrace: TracePayload = {
++  enabled: false,
++  sessionId: 'agt_1',
++  topicId: 'tpc_1',
++  traceName: TraceNameMap.Conversation,
++};
++
++describe('resolveNativeMobileToolLoopTarget', () => {
++  it('targets the agent and topic of a native mobile conversation turn', () => {
++    expect(
++      resolveNativeMobileToolLoopTarget({
++        headers: androidHeaders,
++        payload,
++        trace: conversationTrace,
++      }),
++    ).toEqual({ agentId: 'agt_1', topicId: 'tpc_1' });
++  });
++
++  it('leaves topic title generation a plain completion', () => {
++    expect(
++      resolveNativeMobileToolLoopTarget({
++        headers: androidHeaders,
++        payload,
++        trace: { ...conversationTrace, traceName: TraceNameMap.SummaryTopicTitle },
++      }),
++    ).toBeUndefined();
++  });
++
++  it('ignores web and desktop clients', () => {
++    expect(
++      resolveNativeMobileToolLoopTarget({
++        headers: new Headers({ 'user-agent': 'Mozilla/5.0' }),
++        payload,
++        trace: conversationTrace,
++      }),
++    ).toBeUndefined();
++  });
++
++  it('leaves a client that sends its own tools alone', () => {
++    expect(
++      resolveNativeMobileToolLoopTarget({
++        headers: androidHeaders,
++        payload: {
++          ...payload,
++          tools: [{ function: { name: 'x', parameters: {} }, type: 'function' }],
++        },
++        trace: conversationTrace,
++      }),
++    ).toBeUndefined();
++  });
++
++  it('needs both the agent and the topic', () => {
++    expect(
++      resolveNativeMobileToolLoopTarget({
++        headers: androidHeaders,
++        payload,
++        trace: { ...conversationTrace, topicId: undefined },
++      }),
++    ).toBeUndefined();
++    expect(
++      resolveNativeMobileToolLoopTarget({ headers: androidHeaders, payload, trace: undefined }),
++    ).toBeUndefined();
++  });
++
++  it('skips non-streaming requests', () => {
++    expect(
++      resolveNativeMobileToolLoopTarget({
++        headers: androidHeaders,
++        payload: { ...payload, stream: false },
++        trace: conversationTrace,
++      }),
++    ).toBeUndefined();
++  });
++});
+diff --git a/apps/server/src/services/nativeMobileChat/index.ts b/apps/server/src/services/nativeMobileChat/index.ts
+new file mode 100644
+index 0000000000..f3a728f066
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/index.ts
+@@ -0,0 +1,259 @@
++import { ToolNameResolver } from '@lobechat/context-engine';
++import type { LobeChatDatabase } from '@lobechat/database';
++import type { ChatMethodOptions, ModelRuntime } from '@lobechat/model-runtime';
++import type {
++  ChatStreamPayload,
++  ChatToolPayload,
++  MessageToolCall,
++  TracePayload,
++  UserInterventionConfig,
++} from '@lobechat/types';
++import { TRPCError } from '@trpc/server';
++import debug from 'debug';
++
++import { ConnectorModel } from '@/database/models/connector';
++import { ConnectorToolModel } from '@/database/models/connectorTool';
++import { MessageModel } from '@/database/models/message';
++import { PluginModel } from '@/database/models/plugin';
++import { TopicModel } from '@/database/models/topic';
++import { UserModel } from '@/database/models/user';
++import { resolveToolTimeoutMs } from '@/server/modules/AgentRuntime/resolveToolTimeout';
++import { AgentService } from '@/server/services/agent';
++import { AgentDocumentsService } from '@/server/services/agentDocuments';
++import {
++  type ChatCompletionToolSet,
++  resolveChatCompletionToolSet,
++} from '@/server/services/aiAgent/pipeline/chatCompletionToolSet';
++import { resolveRunAgentConfig } from '@/server/services/aiAgent/pipeline/resolveRunAgentConfig';
++import { ComposioService } from '@/server/services/composio';
++import { MarketService } from '@/server/services/market';
++import { mcpService } from '@/server/services/mcp';
++import { ToolExecutionService } from '@/server/services/toolExecution';
++import { BuiltinToolsExecutor } from '@/server/services/toolExecution/builtin';
++
++import { resolveNativeMobileToolLoopTarget } from './target';
++import { APPROVAL_UNAVAILABLE_RESULT, requiresHumanApproval } from './toolCallPolicy';
++import { runChatToolLoop } from './toolLoop';
++
++const log = debug('lobe-server:native-mobile-chat');
++
++export interface NativeMobileChatParams {
++  /** Options the plain completion would be called with (user, metadata, trace). */
++  chatOptions: ChatMethodOptions;
++  headers: Headers;
++  modelRuntime: ModelRuntime;
++  payload: ChatStreamPayload;
++  provider: string;
++  serverDB: LobeChatDatabase;
++  signal?: AbortSignal;
++  trace?: TracePayload;
++  userId: string;
++  workspaceId?: string;
++}
++
++const latestUserText = (payload: ChatStreamPayload) => {
++  const message = payload.messages.findLast((item) => item.role === 'user');
++  if (!message) return '';
++  if (typeof message.content === 'string') return message.content;
++  return message.content
++    .map((part) => (part.type === 'text' ? part.text : ''))
++    .filter(Boolean)
++    .join('\n');
++};
++
++const mergeCallbacks = (
++  base: ChatMethodOptions['callback'],
++  loop: NonNullable<ChatMethodOptions['callback']>,
++): NonNullable<ChatMethodOptions['callback']> => ({
++  ...base,
++  onCompletion: async (data) => {
++    await base?.onCompletion?.(data);
++    await loop.onCompletion?.(data);
++  },
++  onToolsCalling: async (data) => {
++    await base?.onToolsCalling?.(data);
++    await loop.onToolsCalling?.(data);
++  },
++});
++
++const resolveToolSet = async (
++  params: NativeMobileChatParams,
++  target: { agentId: string; topicId: string },
++): Promise<ChatCompletionToolSet | undefined> => {
++  const { payload, provider, serverDB: db, signal, userId, workspaceId } = params;
++
++  // The trace header is client data: the topic must be the caller's own, and
++  // belong to the agent the header names.
++  const topic = await new TopicModel(db, userId, workspaceId).findById(target.topicId);
++  if (!topic || (topic.agentId && topic.agentId !== target.agentId)) {
++    log('topic %s is not an own topic of agent %s, skipping tools', target.topicId, target.agentId);
++    return;
++  }
++
++  const agentService = new AgentService(db, userId, workspaceId);
++  const toolSet = await resolveChatCompletionToolSet(
++    {
++      agentDocumentsService: new AgentDocumentsService(db, userId, workspaceId),
++      composioService: new ComposioService({ db, userId, workspaceId }),
++      connectorModel: new ConnectorModel(db, userId, workspaceId),
++      connectorToolModel: new ConnectorToolModel(db, userId, workspaceId),
++      db,
++      getMarketService: async () => {
++        const settings = await new UserModel(db, userId).getUserSettings().catch((error) => {
++          console.error('[nativeMobileChat] failed to read market token:', error);
++          return undefined;
++        });
++        return new MarketService({
++          accessToken: (settings?.market as { accessToken?: string } | undefined)?.accessToken,
++          userInfo: { userId },
++        });
++      },
++      messageModel: new MessageModel(db, userId, workspaceId),
++      pluginModel: new PluginModel(db, userId, workspaceId),
++      resolveAgentConfig: (identifier, overrides) =>
++        resolveRunAgentConfig(
++          {
++            db,
++            resolveAgentConfigOrThrow: async (id) => {
++              const config = await agentService.getAgentConfig(id);
++              if (!config) throw new TRPCError({ code: 'NOT_FOUND', message: 'Agent not found' });
++              return config;
++            },
++            userId,
++            workspaceId,
++          },
++          {
++            identifier,
++            modelOverride: overrides.model,
++            providerOverride: overrides.provider,
++            throwIfExecutionAborted: async () => {},
++          },
++        ),
++      userId,
++      workspaceId,
++    },
++    {
++      agentId: target.agentId,
++      model: payload.model,
++      prompt: latestUserText(payload),
++      provider,
++      signal,
++      topicId: target.topicId,
++    },
++  );
++
++  return toolSet.tools.length > 0 ? toolSet : undefined;
++};
++
++const readInterventionConfig = async (db: LobeChatDatabase, userId: string) => {
++  try {
++    const settings = await new UserModel(db, userId).getUserSettings();
++    return (settings?.tool as { humanIntervention?: UserInterventionConfig } | undefined)
++      ?.humanIntervention;
++  } catch (error) {
++    // Unknown settings fall back to manual approval — the strictest mode.
++    console.error('[nativeMobileChat] failed to read approval settings:', error);
++    return undefined;
++  }
++};
++
++/**
++ * Serve a native mobile conversation turn with the agent's enabled tools.
++ *
++ * Returns `undefined` when the request is not such a turn, or the agent has no
++ * tool this path can run, and the caller should serve the plain completion
++ * exactly as before. Setup failures degrade the same way: the user still gets
++ * an answer, just without tools.
++ */
++export const chatWithNativeMobileTools = async (
++  params: NativeMobileChatParams,
++): Promise<Response | undefined> => {
++  const { chatOptions, headers, modelRuntime, payload, serverDB, signal, trace, userId } = params;
++  const target = resolveNativeMobileToolLoopTarget({ headers, payload, trace });
++  if (!target) return;
++
++  let toolSet: ChatCompletionToolSet | undefined;
++  try {
++    toolSet = await resolveToolSet(params, target);
++  } catch (error) {
++    if (signal?.aborted) throw error;
++    console.error('[nativeMobileChat] tool discovery failed, serving without tools:', error);
++    return;
++  }
++  if (!toolSet) return;
++
++  log(
++    'serving agent %s topic %s with %d tool(s)',
++    target.agentId,
++    target.topicId,
++    toolSet.tools.length,
++  );
++
++  const { manifestMap, sourceMap, tools } = toolSet;
++  const offeredNames = tools.map((tool) => tool.function.name);
++  const resolver = new ToolNameResolver();
++  const interventionConfig = await readInterventionConfig(serverDB, userId);
++  const toolExecutionService = new ToolExecutionService({
++    builtinToolsExecutor: new BuiltinToolsExecutor(serverDB, userId),
++    mcpService,
++  });
++
++  const executeToolCall = async (toolCall: MessageToolCall, loopSignal: AbortSignal) => {
++    const [resolved] = resolver.resolve([toolCall], manifestMap, offeredNames);
++    if (!resolved) return `Tool "${toolCall.function.name}" is not available.`;
++
++    const call: ChatToolPayload = { ...resolved, source: sourceMap[resolved.identifier] };
++    const manifest = manifestMap[call.identifier];
++    if (await requiresHumanApproval(call, manifest, interventionConfig)) {
++      log('refused %s:%s: approval required', call.identifier, call.apiName);
++      return APPROVAL_UNAVAILABLE_RESULT;
++    }
++
++    let args: Record<string, unknown> | undefined;
++    try {
++      args = JSON.parse(call.arguments || '{}');
++    } catch {
++      args = undefined;
++    }
++
++    const execution = toolExecutionService.executeTool(call, {
++      agentId: target.agentId,
++      executionTimeoutMs: resolveToolTimeoutMs({ apiName: call.apiName, args, manifest }),
++      serverDB,
++      toolCallId: call.id,
++      toolManifestMap: manifestMap,
++      topicId: target.topicId,
++      userId,
++      workspaceId: params.workspaceId,
++    });
++    // A cancelled request stops waiting; work already handed to a tool server
++    // cannot be recalled and finishes in the background.
++    let onAbort: (() => void) | undefined;
++    const aborted = new Promise<never>((_, reject) => {
++      onAbort = () => reject(loopSignal.reason);
++      if (loopSignal.aborted) onAbort();
++      else loopSignal.addEventListener('abort', onAbort, { once: true });
++    });
++    try {
++      const result = await Promise.race([execution, aborted]);
++      return result.content;
++    } finally {
++      if (onAbort) loopSignal.removeEventListener('abort', onAbort);
++    }
++  };
++
++  let isFirstStep = true;
++  return runChatToolLoop({
++    chat: (stepPayload, callback, loopSignal) => {
++      // Tracing covers one generation; later steps are served untraced.
++      const options: ChatMethodOptions = isFirstStep
++        ? { ...chatOptions, callback: mergeCallbacks(chatOptions.callback, callback) }
++        : { metadata: chatOptions.metadata, user: chatOptions.user, callback };
++      isFirstStep = false;
++      return modelRuntime.chat(stepPayload, { ...options, signal: loopSignal });
++    },
++    executeToolCall,
++    payload: { ...payload, tools },
++    signal,
++  });
++};
+diff --git a/apps/server/src/services/nativeMobileChat/target.ts b/apps/server/src/services/nativeMobileChat/target.ts
+new file mode 100644
+index 0000000000..67fbb35493
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/target.ts
+@@ -0,0 +1,42 @@
++import type { ChatStreamPayload, TracePayload } from '@lobechat/types';
++import { TraceNameMap } from '@lobechat/types';
++import { parseClientMetadata } from '@lobechat/utils/server';
++
++export interface NativeMobileToolLoopTarget {
++  agentId: string;
++  topicId: string;
++}
++
++/**
++ * Whether a `/webapi/chat` request is a native mobile conversation turn that
++ * the server should serve with the agent's tools.
++ *
++ * The native apps (LobeHub-Mobile/android-v1.0.22 as captured) send no tool
++ * definitions and have no tool loop. Their only link to the agent is the
++ * `X-lobe-trace` header, sent even with tracing disabled: `sessionId` carries
++ * the agent id and `topicId` the topic. `traceName` tells the conversation
++ * turn apart from auxiliary requests such as topic-title generation, which
++ * must stay plain completions.
++ *
++ * A request that already carries `tools` is left alone: that client runs its
++ * own loop.
++ */
++export const resolveNativeMobileToolLoopTarget = ({
++  headers,
++  payload,
++  trace,
++}: {
++  headers: Headers;
++  payload: ChatStreamPayload;
++  trace?: TracePayload;
++}): NativeMobileToolLoopTarget | undefined => {
++  if (parseClientMetadata(headers).type !== 'mobile') return;
++  if (trace?.traceName !== TraceNameMap.Conversation) return;
++  if (payload.stream === false || payload.tools?.length) return;
++
++  const agentId = trace.sessionId;
++  const topicId = trace.topicId;
++  if (!agentId || !topicId) return;
++
++  return { agentId, topicId };
++};
+-- 
+2.55.0
+

@@ -1,0 +1,640 @@
+From 92181ab8c0fdd7c1296c875b6685422d19c58e59 Mon Sep 17 00:00:00 2001
+From: Emilien <4016501+unixfox@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 16:05:11 +0200
+Subject: [PATCH 2/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20add=20a=20server-?=
+ =?UTF-8?q?side=20model=20=E2=86=92=20tool=20=E2=86=92=20model=20loop=20fo?=
+ =?UTF-8?q?r=20completion=20streams?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Streams one ordinary completion to the client: content events of every
+step are forwarded, tool_calls never reach it, and stop / usage / speed are
+sent once at the end with usage summed. Bounded steps, tool errors fed back
+to the model, cancellation stops the loop.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ .../__tests__/toolLoop.test.ts                | 273 +++++++++++++++
+ .../src/services/nativeMobileChat/toolLoop.ts | 329 ++++++++++++++++++
+ 2 files changed, 602 insertions(+)
+ create mode 100644 apps/server/src/services/nativeMobileChat/__tests__/toolLoop.test.ts
+ create mode 100644 apps/server/src/services/nativeMobileChat/toolLoop.ts
+
+diff --git a/apps/server/src/services/nativeMobileChat/__tests__/toolLoop.test.ts b/apps/server/src/services/nativeMobileChat/__tests__/toolLoop.test.ts
+new file mode 100644
+index 0000000000..8b8d71c48b
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/__tests__/toolLoop.test.ts
+@@ -0,0 +1,273 @@
++// @vitest-environment node
++import type { ChatStreamPayload, MessageToolCall } from '@lobechat/types';
++import { describe, expect, it, vi } from 'vitest';
++
++import type { ToolLoopChat } from '../toolLoop';
++import { runChatToolLoop, TOOL_STEP_LIMIT_NOTICE } from '../toolLoop';
++
++interface FakeStep {
++  events: [event: string, data: unknown][];
++  text?: string;
++  toolCalls?: MessageToolCall[];
++}
++
++const sse = (events: FakeStep['events']) =>
++  events.map(([event, data]) => `id: chat_1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
++
++/**
++ * Stands in for `modelRuntime.chat`: streams the step's SSE events and fires
++ * the completion callbacks the real runtime fires while the body is read.
++ */
++const fakeChat = (steps: FakeStep[]) => {
++  const payloads: ChatStreamPayload[] = [];
++  const signals: AbortSignal[] = [];
++  const chat = vi.fn<ToolLoopChat>(async (payload, callback, signal) => {
++    const step = steps[Math.min(payloads.length, steps.length - 1)];
++    payloads.push(payload);
++    signals.push(signal);
++    if (step.toolCalls)
++      await callback.onToolsCalling?.({ chunk: [], toolsCalling: step.toolCalls });
++    await callback.onCompletion?.({ text: step.text ?? '', toolsCalling: step.toolCalls });
++
++    // Split mid-event to exercise the parser's buffering.
++    const body = sse(step.events).join('');
++    const chunks = [body.slice(0, 7), body.slice(7)];
++    return new Response(
++      new ReadableStream({
++        start(controller) {
++          for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
++          controller.close();
++        },
++      }),
++      { headers: { 'content-type': 'text/event-stream' } },
++    );
++  });
++  return { chat, payloads, signals };
++};
++
++const readEvents = async (response: Response) => {
++  const text = await response.text();
++  return text
++    .split('\n\n')
++    .filter(Boolean)
++    .map((block) => {
++      const event = block.match(/^event: (.*)$/m)?.[1];
++      const data = block.match(/^data: (.*)$/m)?.[1];
++      return [event, data === undefined ? undefined : JSON.parse(data)] as const;
++    });
++};
++
++const weatherCall: MessageToolCall = {
++  function: { arguments: '{"city":"Paris"}', name: 'meteoblue____getWeather____mcp' },
++  id: 'call_1',
++  type: 'function',
++};
++
++const payload: ChatStreamPayload = {
++  messages: [
++    { content: 'system prompt', role: 'system' },
++    { content: 'Weather in Paris?', role: 'user' },
++  ],
++  model: 'deepseek/deepseek-v4.1-flash',
++  stream: true,
++  temperature: 1,
++  tools: [
++    {
++      function: { name: 'meteoblue____getWeather____mcp', parameters: { type: 'object' } },
++      type: 'function',
++    },
++  ],
++};
++
++describe('runChatToolLoop', () => {
++  it('passes a response without tool calls through unchanged', async () => {
++    const { chat } = fakeChat([
++      {
++        events: [
++          ['reasoning', 'thinking'],
++          ['reasoning_signature', 'sig'],
++          ['text', 'Hello'],
++          ['stop', 'stop'],
++          ['usage', { totalTokens: 3 }],
++        ],
++        text: 'Hello',
++      },
++    ]);
++    const executeToolCall = vi.fn();
++
++    const response = await runChatToolLoop({ chat, executeToolCall, payload });
++
++    expect(await readEvents(response)).toEqual([
++      ['reasoning', 'thinking'],
++      ['text', 'Hello'],
++      ['reasoning_signature', 'sig'],
++      ['stop', 'stop'],
++      ['usage', { totalTokens: 3 }],
++    ]);
++    expect(chat).toHaveBeenCalledTimes(1);
++    expect(executeToolCall).not.toHaveBeenCalled();
++  });
++
++  it('executes tool calls on the server and streams only the combined answer', async () => {
++    const { chat, payloads } = fakeChat([
++      {
++        events: [
++          ['reasoning', 'need weather'],
++          ['reasoning_signature', 'sig-1'],
++          ['text', 'Checking.'],
++          ['tool_calls', [{ function: weatherCall.function, id: 'call_1', index: 0 }]],
++          ['stop', 'tool_calls'],
++          ['usage', { cost: 0.5, totalTokens: 10 }],
++          ['speed', { tps: 1 }],
++        ],
++        text: 'Checking.',
++        toolCalls: [weatherCall],
++      },
++      {
++        events: [
++          ['text', 'It is 20°C.'],
++          ['stop', 'stop'],
++          ['usage', { cost: 0.25, totalTokens: 5 }],
++          ['speed', { tps: 2 }],
++        ],
++        text: 'It is 20°C.',
++      },
++    ]);
++    const executeToolCall = vi.fn(async () => '{"temperature":20}');
++
++    const response = await runChatToolLoop({ chat, executeToolCall, payload });
++
++    expect(await readEvents(response)).toEqual([
++      ['reasoning', 'need weather'],
++      ['text', 'Checking.'],
++      ['text', '\n\n'],
++      ['text', 'It is 20°C.'],
++      ['stop', 'stop'],
++      ['usage', { cost: 0.75, totalTokens: 15 }],
++      ['speed', { tps: 2 }],
++    ]);
++    expect(executeToolCall).toHaveBeenCalledWith(weatherCall, expect.any(AbortSignal));
++
++    // The follow-up request replays the conversation plus the tool round.
++    expect(payloads[1].tools).toEqual(payload.tools);
++    expect(payloads[1].model).toBe(payload.model);
++    expect(payloads[1].temperature).toBe(1);
++    expect(payloads[1].messages).toEqual([
++      ...payload.messages,
++      { content: 'Checking.', role: 'assistant', tool_calls: [weatherCall] },
++      {
++        content: '{"temperature":20}',
++        name: weatherCall.function.name,
++        role: 'tool',
++        tool_call_id: 'call_1',
++      },
++    ]);
++  });
++
++  it('hands a failing tool back to the model as a tool result', async () => {
++    const { chat, payloads } = fakeChat([
++      { events: [['stop', 'tool_calls']], toolCalls: [weatherCall] },
++      { events: [['text', 'The tool failed.']], text: 'The tool failed.' },
++    ]);
++    const executeToolCall = vi.fn(async () => {
++      throw new Error('MCP server unreachable');
++    });
++
++    const events = await readEvents(await runChatToolLoop({ chat, executeToolCall, payload }));
++
++    expect(events).toContainEqual(['text', 'The tool failed.']);
++    expect(payloads[1].messages.at(-1)).toMatchObject({
++      content: 'Tool execution failed: MCP server unreachable',
++      role: 'tool',
++    });
++  });
++
++  it('stops at the step limit and says so', async () => {
++    const { chat } = fakeChat([
++      {
++        events: [
++          ['text', 'again'],
++          ['stop', 'tool_calls'],
++        ],
++        text: 'again',
++        toolCalls: [weatherCall],
++      },
++    ]);
++    const executeToolCall = vi.fn(async () => 'ok');
++
++    const events = await readEvents(
++      await runChatToolLoop({ chat, executeToolCall, maxSteps: 3, payload }),
++    );
++
++    expect(chat).toHaveBeenCalledTimes(3);
++    expect(executeToolCall).toHaveBeenCalledTimes(2);
++    expect(events.at(-2)).toEqual(['text', TOOL_STEP_LIMIT_NOTICE]);
++    expect(events.at(-1)).toEqual(['stop', 'tool_calls']);
++  });
++
++  it('forwards a provider error from a later step and ends the stream', async () => {
++    const { chat } = fakeChat([
++      { events: [['stop', 'tool_calls']], toolCalls: [weatherCall] },
++      { events: [['error', { message: 'quota exceeded', type: 'ProviderBizError' }]] },
++    ]);
++
++    const events = await readEvents(
++      await runChatToolLoop({ chat, executeToolCall: async () => 'ok', payload }),
++    );
++
++    expect(events).toEqual([['error', { message: 'quota exceeded', type: 'ProviderBizError' }]]);
++  });
++
++  it('reports a later step that fails to start as an error event', async () => {
++    const { chat } = fakeChat([{ events: [['stop', 'tool_calls']], toolCalls: [weatherCall] }]);
++    chat.mockImplementationOnce(chat.getMockImplementation()!).mockRejectedValueOnce({
++      error: { message: 'Invalid API key' },
++      errorType: 'InvalidProviderAPIKey',
++    });
++
++    const events = await readEvents(
++      await runChatToolLoop({ chat, executeToolCall: async () => 'ok', payload }),
++    );
++
++    expect(events).toEqual([
++      [
++        'error',
++        {
++          body: { message: 'Invalid API key' },
++          message: 'Invalid API key',
++          type: 'InvalidProviderAPIKey',
++        },
++      ],
++    ]);
++  });
++
++  it('rejects when the first model call fails, like a plain completion', async () => {
++    const chat = vi.fn<ToolLoopChat>().mockRejectedValue({ errorType: 'InvalidProviderAPIKey' });
++
++    await expect(
++      runChatToolLoop({ chat, executeToolCall: async () => 'ok', payload }),
++    ).rejects.toEqual({ errorType: 'InvalidProviderAPIKey' });
++  });
++
++  it('stops the loop when the client goes away', async () => {
++    const { chat, signals } = fakeChat([
++      { events: [['stop', 'tool_calls']], toolCalls: [weatherCall] },
++    ]);
++    const requestController = new AbortController();
++    const executeToolCall = vi.fn(async () => {
++      requestController.abort();
++      return 'late result';
++    });
++
++    const response = await runChatToolLoop({
++      chat,
++      executeToolCall,
++      payload,
++      signal: requestController.signal,
++    });
++    await response.text();
++
++    expect(signals[0].aborted).toBe(true);
++    expect(chat).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/apps/server/src/services/nativeMobileChat/toolLoop.ts b/apps/server/src/services/nativeMobileChat/toolLoop.ts
+new file mode 100644
+index 0000000000..cf6e881dc3
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/toolLoop.ts
+@@ -0,0 +1,329 @@
++import type { ChatMethodOptions, OnFinishData } from '@lobechat/model-runtime';
++import type { ChatStreamPayload, MessageToolCall, OpenAIChatMessage } from '@lobechat/types';
++import { isRecord } from '@lobechat/utils/object';
++
++/** Model calls per request, tool rounds included. */
++export const MAX_TOOL_LOOP_STEPS = 10;
++
++export const TOOL_STEP_LIMIT_NOTICE = `\n\n(Stopped after ${MAX_TOOL_LOOP_STEPS} tool steps.)`;
++
++export type ToolLoopChat = (
++  payload: ChatStreamPayload,
++  callback: NonNullable<ChatMethodOptions['callback']>,
++  signal: AbortSignal,
++) => Promise<Response>;
++
++/** Resolves to the content handed back to the model as the tool result. */
++export type ToolLoopExecuteToolCall = (
++  toolCall: MessageToolCall,
++  signal: AbortSignal,
++) => Promise<string>;
++
++export interface RunChatToolLoopParams {
++  chat: ToolLoopChat;
++  executeToolCall: ToolLoopExecuteToolCall;
++  maxSteps?: number;
++  /** Request payload with the offered `tools` already set. */
++  payload: ChatStreamPayload;
++  signal?: AbortSignal;
++}
++
++interface SSEEvent {
++  data?: unknown;
++  event?: string;
++  raw: string;
++}
++
++/**
++ * Held until the whole response is known. Reasoning signatures and Responses
++ * items describe ONE provider response; a multi-step answer concatenates the
++ * reasoning of several, so replaying any single signature against it on the
++ * next turn would be rejected by the provider.
++ */
++const PER_RESPONSE_EVENTS = new Set([
++  'flagged_reasoning_signature',
++  'reasoning_response_item',
++  'reasoning_signature',
++]);
++
++const encoder = new TextEncoder();
++
++const parseEvent = (raw: string): SSEEvent => {
++  let event: string | undefined;
++  let dataText: string | undefined;
++  for (const line of raw.split('\n')) {
++    if (line.startsWith('event:')) event = line.slice(6).trim();
++    else if (line.startsWith('data:')) dataText = line.slice(5).trim();
++  }
++
++  let data: unknown;
++  if (dataText !== undefined) {
++    try {
++      data = JSON.parse(dataText);
++    } catch {
++      data = dataText;
++    }
++  }
++  return { data, event, raw };
++};
++
++const formatEvent = (id: string, event: string, data: unknown) =>
++  `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
++
++async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<SSEEvent> {
++  const reader = body.getReader();
++  const decoder = new TextDecoder();
++  let buffer = '';
++  try {
++    while (true) {
++      const { done, value } = await reader.read();
++      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
++
++      let boundary = buffer.indexOf('\n\n');
++      while (boundary !== -1) {
++        const raw = buffer.slice(0, boundary);
++        buffer = buffer.slice(boundary + 2);
++        if (raw.trim()) yield parseEvent(raw);
++        boundary = buffer.indexOf('\n\n');
++      }
++
++      if (done) break;
++    }
++    if (buffer.trim()) yield parseEvent(buffer);
++  } finally {
++    reader.releaseLock();
++  }
++}
++
++/** Token counts and costs add up across steps; anything else keeps the latest value. */
++const mergeUsage = (total: unknown, next: unknown) => {
++  if (!isRecord(total) || !isRecord(next)) return next;
++
++  const merged: Record<string, unknown> = { ...total };
++  for (const [key, value] of Object.entries(next)) {
++    const previous = merged[key];
++    merged[key] =
++      typeof value === 'number' && typeof previous === 'number' ? previous + value : value;
++  }
++  return merged;
++};
++
++const toErrorEventData = (error: unknown) => {
++  const payload = isRecord(error) ? error : {};
++  const errorType = typeof payload.errorType === 'string' ? payload.errorType : undefined;
++  const inner = payload.error ?? error;
++  const message =
++    inner instanceof Error
++      ? inner.message
++      : isRecord(inner) && typeof inner.message === 'string'
++        ? inner.message
++        : String(inner);
++
++  return {
++    body: isRecord(inner) ? inner : { message },
++    message,
++    type: errorType ?? 'AgentRuntimeError',
++  };
++};
++
++interface StepOutcome {
++  completion?: OnFinishData;
++  toolCalls: MessageToolCall[];
++}
++
++/**
++ * Serve one chat completion request with a server-side tool loop, for clients
++ * that stream `/webapi/chat` but cannot execute tool calls themselves.
++ *
++ * The client receives a single ordinary completion stream: text, reasoning and
++ * the other content events of every step are forwarded as they arrive, while
++ * `tool_calls` never reach it (it has nothing to run them with) and the
++ * terminal `stop` / `usage` / `speed` events are sent once, after the last
++ * step, with usage summed over all steps. The tool calls and their results live
++ * only inside this request; the client persists the final answer as usual.
++ *
++ * The first model call is awaited before the response is returned, so a
++ * provider rejection surfaces through the caller's normal error response.
++ */
++export const runChatToolLoop = async ({
++  chat,
++  executeToolCall,
++  maxSteps = MAX_TOOL_LOOP_STEPS,
++  payload,
++  signal,
++}: RunChatToolLoopParams): Promise<Response> => {
++  const abortController = new AbortController();
++  const abort = () => abortController.abort(signal?.reason);
++  if (signal?.aborted) abort();
++  else signal?.addEventListener('abort', abort, { once: true });
++  const loopSignal = abortController.signal;
++
++  const messages: OpenAIChatMessage[] = [...payload.messages];
++
++  let outcome: StepOutcome = { toolCalls: [] };
++  const startStep = () => {
++    outcome = { toolCalls: [] };
++    const step = outcome;
++    return chat(
++      { ...payload, messages: [...messages] },
++      {
++        onCompletion: (data) => {
++          step.completion = data;
++        },
++        onToolsCalling: ({ toolsCalling }) => {
++          step.toolCalls = toolsCalling;
++        },
++      },
++      loopSignal,
++    );
++  };
++
++  let response: Response;
++  try {
++    response = await startStep();
++  } catch (error) {
++    signal?.removeEventListener('abort', abort);
++    throw error;
++  }
++  if (!response.ok || !response.body) {
++    signal?.removeEventListener('abort', abort);
++    return response;
++  }
++
++  let firstResponse: Response | undefined = response;
++
++  const stream = new ReadableStream<Uint8Array>({
++    cancel: () => abortController.abort(),
++    start: async (controller) => {
++      const send = (text: string) => {
++        // A cancelled reader closes the controller; the loop only has to wind down.
++        if (loopSignal.aborted) return;
++        controller.enqueue(encoder.encode(text));
++      };
++
++      let lastId = 'chat';
++      let hasText = false;
++      let usage: unknown;
++      let speed: SSEEvent | undefined;
++      let stop: SSEEvent | undefined;
++      let heldPerResponse: SSEEvent[] = [];
++      let steps = 0;
++      let errored = false;
++
++      try {
++        while (true) {
++          const current = firstResponse ?? (await startStep());
++          firstResponse = undefined;
++          steps += 1;
++          if (!current.body) break;
++
++          const separateFromPreviousStep = hasText;
++          let stepHasText = false;
++
++          for await (const event of readEvents(current.body)) {
++            const idLine = event.raw.split('\n').find((line) => line.startsWith('id:'));
++            if (idLine) lastId = idLine.slice(3).trim() || lastId;
++
++            switch (event.event) {
++              case 'tool_calls': {
++                break;
++              }
++              case 'stop': {
++                stop = event;
++                break;
++              }
++              case 'usage': {
++                usage = mergeUsage(usage, event.data);
++                break;
++              }
++              case 'speed': {
++                speed = event;
++                break;
++              }
++              case 'text': {
++                if (typeof event.data === 'string' && event.data) {
++                  if (separateFromPreviousStep && !stepHasText) {
++                    send(formatEvent(lastId, 'text', '\n\n'));
++                  }
++                  stepHasText = true;
++                  hasText = true;
++                }
++                send(`${event.raw}\n\n`);
++                break;
++              }
++              case 'error': {
++                errored = true;
++                send(`${event.raw}\n\n`);
++                break;
++              }
++              default: {
++                if (event.event && PER_RESPONSE_EVENTS.has(event.event)) {
++                  heldPerResponse.push(event);
++                } else {
++                  send(`${event.raw}\n\n`);
++                }
++              }
++            }
++          }
++
++          if (errored || loopSignal.aborted) break;
++
++          const toolCalls = outcome.toolCalls.length
++            ? outcome.toolCalls
++            : (outcome.completion?.toolsCalling ?? []);
++          if (toolCalls.length === 0) break;
++
++          if (steps >= maxSteps) {
++            send(formatEvent(lastId, 'text', TOOL_STEP_LIMIT_NOTICE));
++            break;
++          }
++
++          messages.push({
++            content: outcome.completion?.text ?? '',
++            reasoning: outcome.completion?.reasoning,
++            role: 'assistant',
++            tool_calls: toolCalls,
++          });
++          for (const toolCall of toolCalls) {
++            let content: string;
++            try {
++              content = await executeToolCall(toolCall, loopSignal);
++            } catch (error) {
++              content = `Tool execution failed: ${(error as Error)?.message ?? String(error)}`;
++            }
++            if (loopSignal.aborted) break;
++            messages.push({
++              content,
++              name: toolCall.function.name,
++              role: 'tool',
++              tool_call_id: toolCall.id,
++            });
++          }
++          if (loopSignal.aborted) break;
++        }
++
++        if (!errored) {
++          if (steps === 1) for (const event of heldPerResponse) send(`${event.raw}\n\n`);
++          heldPerResponse = [];
++          if (stop) send(`${stop.raw}\n\n`);
++          if (usage !== undefined) send(formatEvent(lastId, 'usage', usage));
++          if (speed) send(`${speed.raw}\n\n`);
++        }
++      } catch (error) {
++        if (!loopSignal.aborted) {
++          console.error('[nativeMobileChat] tool loop failed:', error);
++          send(formatEvent(lastId, 'error', toErrorEventData(error)));
++        }
++      } finally {
++        signal?.removeEventListener('abort', abort);
++        try {
++          controller.close();
++        } catch {
++          // Already closed by a cancelled reader.
++        }
++      }
++    },
++  });
++
++  return new Response(stream, { headers: response.headers, status: response.status });
++};
+-- 
+2.55.0
+

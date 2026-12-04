@@ -1,0 +1,174 @@
+From c0c3a105f9eee77cf832d631511705f65f019873 Mon Sep 17 00:00:00 2001
+From: Emilien <4016501+unixfox@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 16:05:12 +0200
+Subject: [PATCH 5/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20route=20native=20?=
+ =?UTF-8?q?mobile=20chat=20requests=20through=20the=20tool=20loop=20(#1901?=
+ =?UTF-8?q?7)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ .../webapi/chat/[provider]/route.test.ts      | 85 ++++++++++++++++++-
+ .../(backend)/webapi/chat/[provider]/route.ts | 20 ++++-
+ 2 files changed, 102 insertions(+), 3 deletions(-)
+
+diff --git a/src/app/(backend)/webapi/chat/[provider]/route.test.ts b/src/app/(backend)/webapi/chat/[provider]/route.test.ts
+index 66dce14939..0dbfd183aa 100644
+--- a/src/app/(backend)/webapi/chat/[provider]/route.test.ts
++++ b/src/app/(backend)/webapi/chat/[provider]/route.test.ts
+@@ -1,12 +1,13 @@
+ // @vitest-environment node
+-import { REQUEST_TOPIC_ID_HEADER } from '@lobechat/const';
++import { LOBE_CHAT_TRACE_HEADER, REQUEST_TOPIC_ID_HEADER } from '@lobechat/const';
+ import { type LobeRuntimeAI } from '@lobechat/model-runtime';
+ import { ModelRuntime } from '@lobechat/model-runtime';
+-import { ChatErrorType } from '@lobechat/types';
++import { ChatErrorType, TraceNameMap } from '@lobechat/types';
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ 
+ import { auth } from '@/auth';
+ import { initModelRuntimeFromDB } from '@/server/modules/ModelRuntime';
++import { resolveChatCompletionToolSet } from '@/server/services/aiAgent/pipeline/chatCompletionToolSet';
+ 
+ import { POST } from './route';
+ 
+@@ -19,6 +20,16 @@ vi.mock('@/server/modules/ModelRuntime', () => ({
+   createTraceOptions: vi.fn().mockReturnValue({}),
+ }));
+ 
++vi.mock('@/database/models/topic', () => ({
++  TopicModel: vi.fn(function () {
++    return { findById: async (id: string) => ({ agentId: 'agt_1', id }) };
++  }),
++}));
++
++vi.mock('@/server/services/aiAgent/pipeline/chatCompletionToolSet', () => ({
++  resolveChatCompletionToolSet: vi.fn(),
++}));
++
+ vi.mock('@/auth', () => ({
+   auth: {
+     api: {
+@@ -150,4 +161,74 @@ describe('POST handler', () => {
+       });
+     });
+   });
++
++  describe('native mobile tools', () => {
++    const weatherTool = {
++      function: { name: 'meteoblue____getWeather____mcp', parameters: { type: 'object' } },
++      type: 'function',
++    };
++    const mobilePayload = {
++      messages: [{ content: 'Use the meteoblue tool for Paris', role: 'user' }],
++      model: 'deepseek/deepseek-v4.1-flash',
++      stream: true,
++    };
++
++    // Headers as captured from LobeHub Android 1.0.22: no tools in the body,
++    // the agent id rides in the trace header's `sessionId`, tracing disabled.
++    const mobileRequest = (traceName: TraceNameMap) =>
++      new Request(new URL('https://test.com'), {
++        body: JSON.stringify(mobilePayload),
++        headers: {
++          'User-Agent': 'LobeHub-Mobile/android-v1.0.22',
++          [LOBE_CHAT_TRACE_HEADER]: Buffer.from(
++            JSON.stringify({ enabled: false, sessionId: 'agt_1', topicId: 'tpc_1', traceName }),
++          ).toString('base64'),
++        },
++        method: 'POST',
++      });
++
++    beforeEach(() => {
++      vi.mocked(resolveChatCompletionToolSet).mockResolvedValue({
++        manifestMap: {
++          meteoblue: {
++            api: [{ description: '', name: 'getWeather', parameters: { type: 'object' } }],
++            identifier: 'meteoblue',
++            meta: { title: 'meteoblue' },
++            type: 'mcp',
++          },
++        },
++        sourceMap: {},
++        tools: [weatherTool],
++      } as any);
++    });
++
++    it("offers the agent's enabled tools to the model", async () => {
++      const chat = vi.fn().mockResolvedValue(new Response('event: text\ndata: "hi"\n\n'));
++      vi.mocked(initModelRuntimeFromDB).mockResolvedValue({ chat } as any);
++
++      const response = await POST(mobileRequest(TraceNameMap.Conversation), {
++        params: Promise.resolve({ provider: 'commandcode' }),
++      });
++      await response.text();
++
++      expect(chat).toHaveBeenCalledTimes(1);
++      expect(chat.mock.calls[0][0]).toEqual({ ...mobilePayload, tools: [weatherTool] });
++      expect(resolveChatCompletionToolSet).toHaveBeenCalledWith(
++        expect.anything(),
++        expect.objectContaining({ agentId: 'agt_1', provider: 'commandcode', topicId: 'tpc_1' }),
++      );
++    });
++
++    it('keeps topic title generation a plain completion', async () => {
++      const chat = vi.fn().mockResolvedValue(new Response('ok'));
++      vi.mocked(initModelRuntimeFromDB).mockResolvedValue({ chat } as any);
++
++      await POST(mobileRequest(TraceNameMap.SummaryTopicTitle), {
++        params: Promise.resolve({ provider: 'githubcopilot' }),
++      });
++
++      expect(chat.mock.calls[0][0]).toEqual(mobilePayload);
++      expect(resolveChatCompletionToolSet).not.toHaveBeenCalled();
++    });
++  });
+ });
+diff --git a/src/app/(backend)/webapi/chat/[provider]/route.ts b/src/app/(backend)/webapi/chat/[provider]/route.ts
+index 2d2379091d..87ca43345d 100644
+--- a/src/app/(backend)/webapi/chat/[provider]/route.ts
++++ b/src/app/(backend)/webapi/chat/[provider]/route.ts
+@@ -5,6 +5,7 @@ import { ChatErrorType } from '@lobechat/types';
+ 
+ import { checkAuth } from '@/app/(backend)/middleware/auth';
+ import { createTraceOptions, initModelRuntimeFromDB } from '@/server/modules/ModelRuntime';
++import { chatWithNativeMobileTools } from '@/server/services/nativeMobileChat';
+ import { type ChatStreamPayload } from '@/types/openai/chat';
+ import { createErrorResponse } from '@/utils/errorResponse';
+ import { getTracePayload } from '@/utils/trace';
+@@ -36,12 +37,29 @@ export const POST = checkAuth(async (req: Request, { params, userId, serverDB })
+       traceOptions = createTraceOptions(data, { provider, trace: tracePayload });
+     }
+ 
+-    return await modelRuntime.chat(data, {
++    const chatOptions = {
+       user: userId,
+       ...traceOptions,
+       metadata: { topicId: req.headers.get(REQUEST_TOPIC_ID_HEADER) ?? undefined },
++    };
++
++    // Native mobile apps have no tool loop: serve their conversation turns with
++    // the agent's tools on the server. Everything else stays a plain completion.
++    const nativeMobileResponse = await chatWithNativeMobileTools({
++      chatOptions,
++      headers: req.headers,
++      modelRuntime,
++      payload: data,
++      provider,
++      serverDB,
+       signal: req.signal,
++      trace: tracePayload,
++      userId,
++      workspaceId,
+     });
++    if (nativeMobileResponse) return nativeMobileResponse;
++
++    return await modelRuntime.chat(data, { ...chatOptions, signal: req.signal });
+   } catch (e) {
+     const {
+       errorType = ChatErrorType.InternalServerError,
+-- 
+2.55.0
+

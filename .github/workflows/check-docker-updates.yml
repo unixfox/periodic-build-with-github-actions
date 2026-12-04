@@ -51,6 +51,7 @@ jobs:
             ["chainguard-ingress-nginx-controller"]="https://github.com/chainguard-forks/ingress-nginx.git"
             ["lobehub-gateway"]="https://github.com/lobehub/lobehub-gateway.git"
             ["lobehub"]="https://github.com/lobehub/lobehub.git refs/tags/"
+            ["languagetool"]="dockerhub:meyay/languagetool"
             #["gpt4free"]="https://github.com/xtekky/gpt4free.git"
             #["nginx-ssl-fingerprint"]="https://github.com/phuslu/nginx-ssl-fingerprint.git"
           )
@@ -59,7 +60,14 @@ jobs:
           mkdir -p .github/versions
           
           for repo in "${!repos[@]}"; do
-            if [[ "${repos[$repo]}" == *"refs/tags/"* ]]; then
+            if [[ "${repos[$repo]}" == dockerhub:* ]]; then
+              # Docker Hub image: track its <version>-<revision> tags (e.g. meyay/languagetool 6.8-15)
+              latest=$(curl -fsSL "https://hub.docker.com/v2/repositories/${repos[$repo]#dockerhub:}/tags?page_size=100&ordering=last_updated" | jq -r '.results[].name' | grep -E '^[0-9]+\.[0-9]+-[0-9]+$' | sort -V | tail -1)
+              if [ -z "$latest" ]; then
+                echo "Could not fetch tags for ${repos[$repo]}, skipping"
+                continue
+              fi
+            elif [[ "${repos[$repo]}" == *"refs/tags/"* ]]; then
               latest=$(git ls-remote --refs --tags ${repos[$repo]%% *} | awk -F/ '/refs\/tags\/v[0-9]+\.[0-9]/ {print $3}' | sort -V | tail -1)
             else
               latest=$(git ls-remote ${repos[$repo]} | head -n1)
@@ -166,6 +174,9 @@ jobs:
                 ;;
               "lobehub")
                 gh workflow run docker-build-lobehub.yml || echo "Failed to trigger lobehub workflow (may be disabled)"
+                ;;
+              "languagetool")
+                gh workflow run docker-build-languagetool.yml || echo "Failed to trigger languagetool workflow (may be disabled)"
                 ;;
               #"gpt4free")
               #  gh workflow run docker-build-gpt4free.yml || echo "Failed to trigger gpt4free workflow (may be disabled)"

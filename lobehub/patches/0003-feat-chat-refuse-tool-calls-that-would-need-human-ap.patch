@@ -1,0 +1,194 @@
+From cd83f722922011f46121b9e4fa40a78c325cf6aa Mon Sep 17 00:00:00 2001
+From: Emilien <4016501+unixfox@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 16:05:11 +0200
+Subject: [PATCH 3/5] =?UTF-8?q?=E2=9C=A8=20feat(chat):=20refuse=20tool=20c?=
+ =?UTF-8?q?alls=20that=20would=20need=20human=20approval?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Mirrors the server agent runtime's intervention rules (security blacklist,
+per-tool policies, the user's approval mode and allow-list) for a client
+that cannot approve: such calls are refused, never auto-approved.
+
+Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
+---
+ .../__tests__/toolCallPolicy.test.ts          | 83 +++++++++++++++++++
+ .../nativeMobileChat/toolCallPolicy.ts        | 75 +++++++++++++++++
+ 2 files changed, 158 insertions(+)
+ create mode 100644 apps/server/src/services/nativeMobileChat/__tests__/toolCallPolicy.test.ts
+ create mode 100644 apps/server/src/services/nativeMobileChat/toolCallPolicy.ts
+
+diff --git a/apps/server/src/services/nativeMobileChat/__tests__/toolCallPolicy.test.ts b/apps/server/src/services/nativeMobileChat/__tests__/toolCallPolicy.test.ts
+new file mode 100644
+index 0000000000..11bdfa2395
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/__tests__/toolCallPolicy.test.ts
+@@ -0,0 +1,83 @@
++// @vitest-environment node
++import type { LobeToolManifest } from '@lobechat/context-engine';
++import { describe, expect, it } from 'vitest';
++
++import { requiresHumanApproval } from '../toolCallPolicy';
++
++const manifest = (humanIntervention?: unknown): LobeToolManifest =>
++  ({
++    api: [
++      {
++        description: 'Run a shell command',
++        humanIntervention,
++        name: 'run',
++        parameters: { properties: {}, type: 'object' },
++      },
++    ],
++    identifier: 'shell-mcp',
++    meta: { title: 'Shell' },
++    type: 'mcp',
++  }) as LobeToolManifest;
++
++const call = (args: Record<string, unknown> = {}) => ({
++  apiName: 'run',
++  arguments: JSON.stringify(args),
++  identifier: 'shell-mcp',
++});
++
++describe('requiresHumanApproval', () => {
++  it('runs a tool without an intervention policy in the default manual mode', async () => {
++    expect(await requiresHumanApproval(call(), manifest(), undefined)).toBe(false);
++  });
++
++  it('refuses a tool that asks for approval in manual mode', async () => {
++    expect(await requiresHumanApproval(call(), manifest('required'), undefined)).toBe(true);
++    expect(
++      await requiresHumanApproval(call(), manifest('required'), { approvalMode: 'manual' }),
++    ).toBe(true);
++  });
++
++  it('honours auto-run for overridable approvals only', async () => {
++    const autoRun = { approvalMode: 'auto-run' as const };
++
++    expect(await requiresHumanApproval(call(), manifest('required'), autoRun)).toBe(false);
++    expect(await requiresHumanApproval(call(), manifest('always'), autoRun)).toBe(true);
++  });
++
++  it('refuses a call on the security blacklist even in auto-run', async () => {
++    expect(
++      await requiresHumanApproval(call({ command: 'rm -rf /' }), manifest(), {
++        approvalMode: 'auto-run',
++      }),
++    ).toBe(true);
++  });
++
++  it('runs only allow-listed tools in allow-list mode', async () => {
++    expect(
++      await requiresHumanApproval(call(), manifest('required'), {
++        allowList: ['shell-mcp/run'],
++        approvalMode: 'allow-list',
++      }),
++    ).toBe(false);
++    expect(
++      await requiresHumanApproval(call(), manifest(), {
++        allowList: ['other/run'],
++        approvalMode: 'allow-list',
++      }),
++    ).toBe(true);
++  });
++
++  it('treats a dynamic policy as needing approval', async () => {
++    expect(
++      await requiresHumanApproval(
++        call(),
++        manifest({ dynamic: { default: 'never', type: 'pathScope' } }),
++        { approvalMode: 'auto-run' },
++      ),
++    ).toBe(true);
++  });
++
++  it('refuses a tool without a manifest', async () => {
++    expect(await requiresHumanApproval(call(), undefined, undefined)).toBe(true);
++  });
++});
+diff --git a/apps/server/src/services/nativeMobileChat/toolCallPolicy.ts b/apps/server/src/services/nativeMobileChat/toolCallPolicy.ts
+new file mode 100644
+index 0000000000..60625dd30d
+--- /dev/null
++++ b/apps/server/src/services/nativeMobileChat/toolCallPolicy.ts
+@@ -0,0 +1,75 @@
++import {
++  createDefaultGlobalAudits,
++  DEFAULT_SECURITY_BLACKLIST,
++  InterventionChecker,
++} from '@lobechat/agent-runtime';
++import type { LobeToolManifest } from '@lobechat/context-engine';
++import type {
++  ChatToolPayload,
++  HumanInterventionConfig,
++  HumanInterventionPolicy,
++  UserInterventionConfig,
++} from '@lobechat/types';
++import { isRecord } from '@lobechat/utils/object';
++
++export const APPROVAL_UNAVAILABLE_RESULT =
++  'This tool call was not executed: it requires the user to approve it, and this client cannot show approval requests yet. Tell the user to run this request from the LobeHub web or desktop app if they want to approve it.';
++
++const POLICY_RANK: Record<HumanInterventionPolicy, number> = { always: 2, never: 0, required: 1 };
++
++const parseArgs = (raw: string | undefined): Record<string, unknown> => {
++  try {
++    const parsed = JSON.parse(raw || '{}');
++    return isRecord(parsed) ? parsed : {};
++  } catch {
++    return {};
++  }
++};
++
++/**
++ * Whether the call would stop for human approval in the server agent runtime.
++ *
++ * Mirrors `GeneralChatAgent.checkInterventionNeeded` for a client that cannot
++ * approve anything: every call that would wait there is refused here, never
++ * auto-approved. The one deliberate difference is on the safe side — dynamic
++ * intervention configs need resolvers only the runtime has, so they always
++ * count as needing approval.
++ */
++export const requiresHumanApproval = async (
++  toolCall: Pick<ChatToolPayload, 'apiName' | 'arguments' | 'identifier'>,
++  manifest: LobeToolManifest | undefined,
++  userConfig: UserInterventionConfig | undefined,
++): Promise<boolean> => {
++  const { apiName, identifier } = toolCall;
++  const args = parseArgs(toolCall.arguments);
++  const { allowList = [], approvalMode = 'manual' } = userConfig ?? {};
++
++  let globalPolicy: HumanInterventionPolicy | undefined;
++  for (const audit of createDefaultGlobalAudits()) {
++    if (await audit.resolver(args, { securityBlacklist: DEFAULT_SECURITY_BLACKLIST })) {
++      const policy = audit.policy ?? 'always';
++      if (!globalPolicy || POLICY_RANK[policy] > POLICY_RANK[globalPolicy]) globalPolicy = policy;
++    }
++  }
++  if (globalPolicy === 'always') return true;
++
++  const api = manifest?.api?.find((item) => item.name === apiName);
++  const config =
++    (api as { humanIntervention?: unknown } | undefined)?.humanIntervention ??
++    (manifest as { humanIntervention?: unknown } | undefined)?.humanIntervention;
++  if (isRecord(config) && 'dynamic' in config) return true;
++
++  const staticPolicy = InterventionChecker.shouldIntervene({
++    config: config as HumanInterventionConfig | undefined,
++    securityBlacklist: [],
++    toolArgs: args,
++  });
++  if (staticPolicy === 'always') return true;
++
++  if (approvalMode === 'auto-run' || approvalMode === 'headless') return false;
++  if (globalPolicy === 'required') return true;
++  if (!manifest) return true;
++  if (approvalMode === 'allow-list') return !allowList.includes(`${identifier}/${apiName}`);
++
++  return staticPolicy !== 'never';
++};
+-- 
+2.55.0
+

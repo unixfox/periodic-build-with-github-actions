@@ -15,6 +15,7 @@
 - chainguard-ingress-nginx-controller: https://quay.io/unixfox/chainguard-ingress-nginx-controller
 - lobehub-gateway: https://quay.io/unixfox/lobehub-gateway
 - lobehub (patched: server-side tools for native mobile apps): https://quay.io/unixfox/lobehub
+- languagetool (meyay/languagetool + en/fr ngrams + fasttext model baked in, same tags as upstream): https://quay.io/unixfox/languagetool
 
 # frozen/inactive
 Broken, need to be fixed.
@@ -26,7 +27,6 @@ Don't plan to maintain anymore.
 - eternaljukebox: https://quay.io/unixfox/eternaljukebox
 - k8s-zabbix: https://quay.io/unixfox/zabbix-tooling-k8s-zabbix
 - keel: https://quay.io/unixfox/keel
-- languagetool: https://quay.io/unixfox/languagetool
 - mysql-router: https://quay.io/unixfox/mysql-router
 - onlyoffice: https://quay.io/unixfox/onlyoffice
 - pgbouncer: https://quay.io/unixfox/pgbouncer

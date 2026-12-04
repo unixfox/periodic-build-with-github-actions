@@ -1,0 +1,82 @@
+name: Docker build languagetool image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'meyay/languagetool tag to build (e.g. 6.8-15). Empty = latest.'
+        required: false
+  push:
+    paths:
+      - '.github/workflows/docker-build-languagetool.yml'
+      - 'languagetool/**'
+
+env:
+  REGISTRY_IMAGE: quay.io/unixfox/languagetool
+
+jobs:
+
+  build:
+
+    runs-on: 'ubuntu-latest'
+
+    steps:
+      - name: Get latest meyay/languagetool tag
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            # meyay tags are <languagetool version>-<image revision>, e.g. 6.8-15
+            TAG=$(curl -fsSL "https://hub.docker.com/v2/repositories/meyay/languagetool/tags?page_size=100&ordering=last_updated" \
+              | jq -r '.results[].name' | grep -E '^[0-9]+\.[0-9]+-[0-9]+$' | sort -V | tail -1)
+          fi
+          if [ -z "$TAG" ]; then
+            echo "Error: Could not fetch latest tag"
+            exit 1
+          fi
+          echo "tag=$TAG" >> $GITHUB_ENV
+          echo "lt_version=${TAG%-*}" >> $GITHUB_ENV
+        shell: bash
+
+      # The image is ~18 GB uncompressed (en ngrams alone are ~14 GB): make room.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/share/powershell
+          sudo docker image prune --all --force
+          df -h /
+
+      - name: Check Out Repo
+        uses: actions/checkout@v7
+
+      - name: Login to Quay.io
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      # No QEMU needed: the final stage only COPYs data on top of the upstream
+      # multi-arch image, and the data is fetched on the build platform.
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: latest
+
+      - name: Build and push docker image
+        id: docker_build_new
+        uses: docker/build-push-action@v7
+        with:
+          context: ./languagetool
+          file: ./languagetool/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            LT_TAG=${{ env.tag }}
+          # zstd is much faster than gzip on ~18 GB of data
+          outputs: type=image,push=true,compression=zstd,compression-level=3,force-compression=true
+          tags: ${{ env.REGISTRY_IMAGE }}:latest, ${{ env.REGISTRY_IMAGE }}:${{ env.lt_version }}, ${{ env.REGISTRY_IMAGE }}:${{ env.tag }}
+
+      - name: Disk usage after build
+        if: always()
+        run: df -h /
